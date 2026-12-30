@@ -7,7 +7,7 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 # 常量
 # ---------------------------------------------------------------------------
-readonly PROG="$0"
+readonly PROG="$(basename "$0")"
 readonly APP_VERSION="2.3.0"              # 上报字段 version
 readonly CLIENT_TAG="spClient"            # 上报字段 Client
 readonly DEFAULT_PORT=12347               # 首选端口：“测速 URL 端口”字段的构造初值（0x303b）；
@@ -91,6 +91,51 @@ need() { command -v "$1" >/dev/null 2>&1 || die "缺少依赖命令：$1（请�
 # 把 $1 字节/秒 换算为 Mbps（统一用 Mbps 显示）
 bytes_to_mbps() {
   awk -v b="$1" 'BEGIN{ if (b==""||b+0<0) b=0; printf "%.2f", b*8/1000000 }'
+}
+
+# 把 curl 进度表里的速率片段（"12.3M" / "900k" / "0"）换算为 Mbps
+# curl 的进制是 1000（k=1000、M=1000000、G=1000000000）
+speed_token_to_mbps() {
+  awk -v t="$1" 'BEGIN{
+    if (t == "") { print "0.00"; exit }
+    u = substr(t, length(t), 1)
+    n = t
+    if (u ~ /[kKmMgG]/) n = substr(t, 1, length(t) - 1); else u = ""
+    if ((n + 0) <= 0) { print "0.00"; exit }
+    m = 1
+    if (u == "k" || u == "K") m = 1000
+    else if (u == "m" || u == "M") m = 1000000
+    else if (u == "g" || u == "G") m = 1000000000
+    printf "%.2f", (n + 0) * m * 8 / 1000000
+  }'
+}
+
+# 测速过程中的实时速率：后台跟随 curl 写出的进度表，每秒在同一行刷新一次。
+#   $1=方向标签（下行/上行）  $2=curl 的 stderr 文件  $3=curl 的 pid
+# curl 进度表的数据行最后一列即“当前速率”（下载/上传均如此），形如：
+#   100  5000k  100  5000k    0     0  12345k      0  0:00:01  0:00:01 --:--:-- 12345k
+watch_progress() {
+  local label="$1" file="$2" pid="$3" line tok mbps
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 1
+    kill -0 "$pid" 2>/dev/null || break
+    [[ -s "$file" ]] || continue
+    line="$(tail -c 4096 "$file" 2>/dev/null | tr '\r' '\n' | grep -E '[0-9]' | tail -n 1 || true)"
+    [[ -n "$line" ]] || continue
+    tok="$(printf '%s' "$line" | awk '{print $NF}')"
+    [[ "$tok" =~ ^[0-9]+([.][0-9]+)?[kKmMgG]?$ ]] || continue
+    mbps="$(speed_token_to_mbps "$tok")"
+    # 速率为 0 不刷新（curl 在传输收尾时会补刷一行 current speed=0，并非真实网速）
+    [[ "$mbps" != "0.00" ]] || continue
+    printf '\r[%s] %s测速中 ... 实时速率 %s Mbps   ' "$(date '+%H:%M:%S')" "$label" "$mbps"
+  done
+  return 0
+}
+
+# 结束实时速率那一行的显示：终端上清掉该行，重定向到文件时补一个换行
+finish_progress_line() {
+  if [[ -t 1 ]]; then printf '\r\033[K'; else printf '\n'; fi
+  return 0
 }
 
 # 从扁平 JSON 中取字符串值；取不到返回空
@@ -204,6 +249,7 @@ $PROG —— 广东电信宽带测速（Linux 命令行版）  v$APP_VERSION
   不加任何参数时，只查询并显示接入信息（客户端标识、网卡链路速率、
   城市/接入号、公网 IP、本机 IP、签约带宽），不进行下行/上行测速。
   需要测速时：-d 开启下行测速，-u 开启上行测速。
+  测速过程中每秒在同一行刷新一次实时速率，结束后给出本次的平均速率。
 
 选项:
   -d, --download             开启下行测速（时长默认 $DURATION 秒，可用 -t 调整）
@@ -513,9 +559,23 @@ do_download() {
     info "[dry-run] curl --max-time $DURATION -o /dev/null '$url'"
     return 0
   fi
-  local res speed code
-  res="$(curl -s -o /dev/null --max-time "$DURATION" -A "$UA" \
-           -w '%{speed_download} %{size_download} %{http_code}' "$url" 2>/dev/null || true)"
+  local res speed code errf resf pid wpid
+  errf="$TMPDIR_SELF/dl_progress.log"
+  resf="$TMPDIR_SELF/dl_result.log"
+  : > "$errf"; : > "$resf"
+  # 这里刻意不加 -s：curl 的进度表写在 stderr，供实时速率解析；
+  # -w 的汇总结果走 stdout，重定向到 $resf 单独取用。
+  curl -o /dev/null --max-time "$DURATION" -A "$UA" \
+       -w '%{speed_download} %{size_download} %{http_code}' "$url" \
+       > "$resf" 2> "$errf" &
+  pid=$!
+  watch_progress 下行 "$errf" "$pid" &
+  wpid=$!
+  wait "$pid" 2>/dev/null || true
+  kill "$wpid" 2>/dev/null || true
+  wait "$wpid" 2>/dev/null || true
+  finish_progress_line
+  res="$(cat "$resf" 2>/dev/null || true)"
   speed="$(printf '%s' "$res" | awk '{print $1}')"
   code="$(printf '%s' "$res" | awk '{print $3}')"
   if [[ -z "$speed" || "$speed" == "0" ]]; then
@@ -524,6 +584,7 @@ do_download() {
     return 0
   fi
   DL_MBPS="$(bytes_to_mbps "$speed")"
+  info "下行测速完成：平均 ${DL_MBPS} Mbps"
 }
 
 # ---------------------------------------------------------------------------
@@ -578,11 +639,24 @@ do_upload() {
   fi
   TMP_UPLOAD="$(mktemp "${TMPDIR:-/tmp}/gdspeed.XXXXXX")"
   head -c "$UPLOAD_SIZE" /dev/zero > "$TMP_UPLOAD"
-  local res speed code
-  res="$(curl -s -o /dev/null --max-time "$tmo" -A "$UA" \
-           -H 'Expect:' -H 'Content-Type: application/x-www-form-urlencoded' \
-           --data-binary "@${TMP_UPLOAD}" \
-           -w '%{speed_upload} %{http_code}' "$url" 2>/dev/null || true)"
+  local res speed code errf resf pid wpid
+  errf="$TMPDIR_SELF/ul_progress.log"
+  resf="$TMPDIR_SELF/ul_result.log"
+  : > "$errf"; : > "$resf"
+  # 同样不加 -s，保留 curl 进度表用于实时速率显示
+  curl -o /dev/null --max-time "$tmo" -A "$UA" \
+       -H 'Expect:' -H 'Content-Type: application/x-www-form-urlencoded' \
+       --data-binary "@${TMP_UPLOAD}" \
+       -w '%{speed_upload} %{http_code}' "$url" \
+       > "$resf" 2> "$errf" &
+  pid=$!
+  watch_progress 上行 "$errf" "$pid" &
+  wpid=$!
+  wait "$pid" 2>/dev/null || true
+  kill "$wpid" 2>/dev/null || true
+  wait "$wpid" 2>/dev/null || true
+  finish_progress_line
+  res="$(cat "$resf" 2>/dev/null || true)"
   speed="$(printf '%s' "$res" | awk '{print $1}')"
   code="$(printf '%s' "$res" | awk '{print $2}')"
   if [[ -z "$speed" || "$speed" == "0" ]]; then
@@ -591,6 +665,7 @@ do_upload() {
     return 0
   fi
   UL_MBPS="$(bytes_to_mbps "$speed")"
+  info "上行测速完成：平均 ${UL_MBPS} Mbps"
 }
 
 # ---------------------------------------------------------------------------
