@@ -1,0 +1,732 @@
+#!/usr/bin/env bash
+#
+# speedtest-10000gd.sh —— 广东电信宽带测速（Linux 命令行版）
+#
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# 常量
+# ---------------------------------------------------------------------------
+readonly PROG="$0"
+readonly APP_VERSION="2.3.0"              # 上报字段 version
+readonly CLIENT_TAG="spClient"            # 上报字段 Client
+readonly DEFAULT_PORT=12347               # 首选端口：“测速 URL 端口”字段的构造初值（0x303b）；
+#readonly PORT_CANDIDATES="12347 9000 8611 80 8080 443"
+readonly PORT_CANDIDATES="12347"
+readonly DEFAULT_DURATION=10              # 单次测速时长（秒），与官方网页测速 ~10s 一致
+readonly DEFAULT_UPLOAD_SIZE=$((50*1024*1024))   # 初始默认上传包 50 MiB（未用 -u 指定、且无法自适应时使用）
+readonly UPLOAD_SIZE_AUTO_FACTOR=2        # 自适应倍数：上传包(MiB) = 签约上行带宽(Mbps) × 2
+                                          # 例：上行 100 Mbps -> 上传包 200 MiB
+readonly PING_COUNT=5                     # 对应 ping -n 5
+readonly PING_PAYLOAD=1400                # 对应 ping -l 1400
+readonly UA='Mozilla/5.0 (compatible; MSIE 9.0; Windows NT 6.1; WOW64; Trident/5.0);'
+readonly DISCOVER_DEFAULT="https://10000.gd.cn/getServerIps.php"
+readonly ACCESSNUM_URL="http://121.8.176.149:8000/zq_Sys/ZqController/getAccessNum.do"
+readonly REPORT_URL="https://10000.gd.cn/proxy_client_result.php"
+readonly REPORT_URL_S92="https://10000.gd.cn/proxy_client_result_s92.php"
+readonly FALLBACK_HOST="zsj.10000gd.tech"   # 兜底主机
+readonly FALLBACK_IP="14.23.52.70"          # 兜底 IP
+
+# 内置的广东各市测速节点（<城市代号>.10000gd.tech）
+readonly CITY_HOSTS="YF=云浮 SW=汕尾 YJ=阳江 HY=河源 SG=韶关 MZ=梅州 CZ=潮州 QY=清远 ZQ=肇庆 \
+MM=茂名 ZJ=湛江 JY=揭阳 ZH=珠海 ST=汕头 JM=江门 HZ=惠州 ZS=中山 DG=东莞 FS=佛山 GZ=广州 SZ=深圳"
+
+# ---------------------------------------------------------------------------
+# 运行时变量
+# ---------------------------------------------------------------------------
+SERVER_HOST=""          # 测速服务器主机/IP
+SERVER_PORT=""          # 测速服务器端口
+PORT_OVERRIDE=""        # -p 指定的端口（优先于接口返回/默认端口）
+FORCE_CITY=""           # 强制指定城市代号
+IP_REAL=""              # 上报给服务器的本机 IP
+LOCAL_IP=""             # 本机检测到的内网 IP（信息展示用）
+DURATION="$DEFAULT_DURATION"
+UPLOAD_SIZE="$DEFAULT_UPLOAD_SIZE"   # 实际上传包大小（字节），可能被 -u 或自适应逻辑改写
+UPLOAD_SIZE_USER=0                   # 是否由用户 -u 手动指定（1=是，此时不做自适应）
+UPLOAD_TIMEOUT=0                     # 上行测速 HTTP 超时（秒），随包大小自适应
+DO_DOWNLOAD=0                        # 是否执行下行测速：默认 0（不加参数只展示接入信息），-d 置 1
+DO_UPLOAD=0                          # 是否执行上行测速：默认 0，-u 置 1
+DO_REPORT=0
+REPORT_ENDPOINT="$REPORT_URL"
+DRY_RUN=0
+TIMEOUT=15              # 单次 HTTP 连接/读取超时
+TMPDIR_SELF=""
+TMP_UPLOAD=""
+
+DISCOVER_URL="$DISCOVER_DEFAULT"
+
+# 接口返回（getServerIps.php）
+BANDWIDTH_DOWN=""       # 签约下行带宽（Mbps）
+BANDWIDTH_UP=""         # 签约上行带宽（Mbps）
+ACCESS_ACCOUNT=""       # 接入号
+CITY_NAME=""            # 城市（如 广州市）
+CITY_SERVER=""          # 测速城市
+PUBLIC_IP=""            # 接口识别的本机公网 IP
+SERVER_IPS_RAW=""       # serverIpDown 原始串
+CANDIDATES=""           # 候选服务器列表，每行 "<host> <port>"
+
+# 结果
+NIC_SPEED=""            # 网卡链路速率描述（信息展示用，如 "eth0 1000 Mbps"）
+PING_AVG=""
+PING_LOSS=""
+DL_MBPS=""
+UL_MBPS=""
+
+# ---------------------------------------------------------------------------
+# 基础工具函数
+# ---------------------------------------------------------------------------
+log()  { printf '%s\n' "$*" >&2; }
+info() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"; }
+die()  { printf '错误：%s\n' "$*" >&2; exit 1; }
+
+cleanup() {
+  [[ -n "$TMP_UPLOAD" && -f "$TMP_UPLOAD" ]] && rm -f "$TMP_UPLOAD"
+  [[ -n "$TMPDIR_SELF" && -d "$TMPDIR_SELF" ]] && rm -rf "$TMPDIR_SELF"
+  return 0
+}
+trap cleanup EXIT INT TERM
+
+need() { command -v "$1" >/dev/null 2>&1 || die "缺少依赖命令：$1（请先安装）"; }
+
+# 把 $1 字节/秒 换算为 Mbps（统一用 Mbps 显示）
+bytes_to_mbps() {
+  awk -v b="$1" 'BEGIN{ if (b==""||b+0<0) b=0; printf "%.2f", b*8/1000000 }'
+}
+
+# 从扁平 JSON 中取字符串值；取不到返回空
+json_str() { # $1=json  $2=key
+  printf '%s' "$1" | tr -d '\r\n' \
+    | grep -oE "\"$2\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" 2>/dev/null | head -n1 \
+    | sed -E 's/^"[^"]*"[[:space:]]*:[[:space:]]*"//; s/"$//' || true
+}
+
+# 码点（十进制）-> UTF-8 字节串
+cp_to_utf8() {
+  local c="$1"
+  if (( c < 0x80 )); then
+    printf "\\$(printf '%03o' "$c")"
+  elif (( c < 0x800 )); then
+    printf "\\$(printf '%03o' $(( 0xC0 | (c >> 6) )))\\$(printf '%03o' $(( 0x80 | (c & 0x3F) )))"
+  elif (( c < 0x10000 )); then
+    printf "\\$(printf '%03o' $(( 0xE0 | (c >> 12) )))\\$(printf '%03o' $(( 0x80 | ((c >> 6) & 0x3F) )))\\$(printf '%03o' $(( 0x80 | (c & 0x3F) )))"
+  else
+    printf "\\$(printf '%03o' $(( 0xF0 | (c >> 18) )))\\$(printf '%03o' $(( 0x80 | ((c >> 12) & 0x3F) )))\\$(printf '%03o' $(( 0x80 | ((c >> 6) & 0x3F) )))\\$(printf '%03o' $(( 0x80 | (c & 0x3F) )))"
+  fi
+}
+
+# 把 JSON 里的 \uXXXX 转义还原为真实字符（\u5e7f\u5dde\u5e02 -> 广州市），
+# 再展开 \n \t \\ \" 等常见反斜杠转义。
+json_unescape() {
+  local s="$1" out="" pre tail hex cp
+  while [[ "$s" == *'\u'* ]]; do
+    pre="${s%%\\u*}"
+    tail="${s#*\\u}"
+    hex="${tail:0:4}"
+    if [[ "$hex" =~ ^[0-9a-fA-F]{4}$ ]]; then
+      cp=$(( 16#$hex ))
+      if (( cp >= 0xD800 && cp <= 0xDFFF )); then   # 代理区码点：保留原样，避免拼出非法字符
+        out+="$pre\\u$hex"
+      else
+        out+="$pre$(cp_to_utf8 "$cp")"
+      fi
+      s="${tail:4}"
+    else
+      out+="$pre\\u"; s="$tail"
+    fi
+  done
+  printf '%b' "${out}${s}"
+}
+
+# 百分号编码（用于把中文城市名安全拼进上报 URL）
+urlencode() {
+  local s="$1" i c out=""
+  local LC_ALL=C LANG=C
+  for ((i=0; i<${#s}; i++)); do
+    c="${s:i:1}"
+    case "$c" in
+      [a-zA-Z0-9.~_-]) out+="$c" ;;
+      *) out+="$(printf '%%%02X' "'$c")" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# 城市代号/城市名 -> 节点主机名；接受 "GZ"、"广州"、"广州市"
+resolve_city_host() {
+  local raw="$1" code cn pair pcode pcn
+  code="${raw^^}"
+  cn="${raw%市}"
+  for pair in $CITY_HOSTS; do
+    pcode="${pair%%=*}"; pcn="${pair##*=}"
+    if [[ "$code" == "$pcode" || "$cn" == "$pcn" || "$raw" == "$pcn" ]]; then
+      printf '%s.10000gd.tech' "$pcode"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# 城市代号/城市名 -> 中文城市名（"JM"/"江门"/"江门市" -> "江门"）
+city_cn_of() {
+  local raw="$1" pair pcode pcn
+  local code="${raw^^}" cn="${raw%市}"
+  for pair in $CITY_HOSTS; do
+    pcode="${pair%%=*}"; pcn="${pair##*=}"
+    if [[ "$code" == "$pcode" || "$cn" == "$pcn" || "$raw" == "$pcn" ]]; then
+      printf '%s' "$pcn"
+      return 0
+    fi
+  done
+  printf '%s' "$raw"
+}
+
+# 列出所有可选的城市节点（-l / --list-cities）
+list_cities() {
+  local pair code cn
+  printf '%s v%s —— 可选测速城市节点\n' "$PROG" "$APP_VERSION"
+  printf '用 -c/--city 指定，城市代号或城市名皆可：\n\n'
+  for pair in $CITY_HOSTS; do
+    code="${pair%%=*}"; cn="${pair##*=}"
+    printf '  %-5s %s\t(%s.10000gd.tech)\n' "$code" "$cn" "$code"
+  done
+  printf '\n共 %s 个城市节点。示例：%s -c GZ   或   %s -c 广州\n' \
+    "$(printf '%s\n' $CITY_HOSTS | wc -l)" "$PROG" "$PROG"
+}
+
+usage() {
+  cat <<EOF
+$PROG —— 广东电信宽带测速（Linux 命令行版）  v$APP_VERSION
+
+用法:
+  $PROG [选项]
+
+默认行为:
+  不加任何参数时，只查询并显示接入信息（客户端标识、网卡链路速率、
+  城市/接入号、公网 IP、本机 IP、签约带宽），不进行下行/上行测速。
+  需要测速时：-d 开启下行测速，-u 开启上行测速。
+
+选项:
+  -d, --download             开启下行测速（时长默认 $DURATION 秒，可用 -t 调整）
+  -u, --upload-size [MiB]    开启上行测速，两种用法：
+                             · -u 不带数字   -> 上传包大小自适应（签约上行带宽 >0 时取该值×$UPLOAD_SIZE_AUTO_FACTOR MiB，否则 $((DEFAULT_UPLOAD_SIZE/1024/1024)) MiB）
+                             · -u <MiB>     -> 手动指定上行发送的数据量为 <MiB> MiB
+  -c, --city <代号|城市名>   指定测速城市节点，如 GZ / 广州 / 广州市
+  -l, --list-cities          列出所有可选的城市代号与城市名，然后退出
+  -s, --server <host[:port]> 直接指定测速服务器（跳过自动发现）
+  -p, --port <端口>          测速服务器端口（默认按候选自动探测：$PORT_CANDIDATES）
+  -t, --duration <秒>        下行测速时长（默认 $DURATION 秒）
+      --report               测速完成后把结果上报到 10000.gd.cn
+      --report-endpoint <s92|URL>  上报接口：s92 使用备用接口，或传完整 http(s) URL
+  -i, --ip <IP>              用作 ip_real 上报的本机 IP（默认自动检测）
+      --discover-url <URL>   覆盖服务器发现接口地址（调试用）
+      --dry-run              只打印将执行的操作，不发起任何请求
+  -h, --help                 显示本帮助
+      --version              显示版本
+
+示例:
+  $PROG                       # 只显示接入信息（城市/接入号、公网 IP、签约带宽……）
+  $PROG -d                    # 只做下行测速
+  $PROG -u                    # 只做上行测速，上传包大小自适应
+  $PROG -d -u                 # 下行 + 上行，上传包自适应
+  $PROG -d -u 200             # 下行 + 上行，上传包手动指定 200 MiB
+  $PROG -l                    # 列出所有可选的城市代号与城市名
+  $PROG -c 江门 -d -t 8       # 用江门节点，下行测 8 秒
+EOF
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -c|--city)          FORCE_CITY="${2:?}"; shift 2 ;;
+      -l|--list-cities)   list_cities; exit 0 ;;
+      -s|--server)        SERVER_HOST="${2%%:*}"; [[ "$2" == *:* ]] && SERVER_PORT="${2##*:}"; shift 2 ;;
+      -p|--port)          SERVER_PORT="${2:?}"; PORT_OVERRIDE="${2:?}"; shift 2 ;;
+      -t|--duration)      DURATION="${2:?}"; shift 2 ;;
+      -d|--download)      DO_DOWNLOAD=1; shift ;;
+      -u|--upload-size)   # -u 带数字 = 手动指定上传包大小；-u 单独出现 = 开启上行并自适应
+                          DO_UPLOAD=1
+                          if [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]]; then
+                            UPLOAD_SIZE=$(( 10#$2 * 1024 * 1024 )); UPLOAD_SIZE_USER=1; shift 2
+                          else
+                            UPLOAD_SIZE_USER=0; shift
+                          fi ;;
+      --report)           DO_REPORT=1; shift ;;
+      --report-endpoint)  # 传 s92 用备用接口，传完整 URL 则直接使用该地址
+                          case "${2:?}" in
+                            *s92*)   REPORT_ENDPOINT="$REPORT_URL_S92" ;;
+                            http*)   REPORT_ENDPOINT="$2" ;;
+                            *)       die "--report-endpoint 只接受 s92 或完整 http(s) URL" ;;
+                          esac
+                          shift 2 ;;
+      -i|--ip)            IP_REAL="${2:?}"; shift 2 ;;
+      --discover-url)     DISCOVER_URL="${2:?}"; shift 2 ;;
+      --dry-run)          DRY_RUN=1; shift ;;
+      -h|--help)          usage; exit 0 ;;
+      --version)          echo "$PROG v$APP_VERSION"; exit 0 ;;
+      *) die "未知参数：$1（用 --help 查看用法）" ;;
+    esac
+  done
+  [[ "$DURATION" =~ ^[0-9]+$ && "$DURATION" -gt 0 ]] || die "--duration 必须是正整数"
+  [[ "$UPLOAD_SIZE" =~ ^[0-9]+$ && "$UPLOAD_SIZE" -gt 0 ]] || die "上传包大小必须是正整数（单位 MiB）"
+}
+
+# ---------------------------------------------------------------------------
+# 1) 本机信息：IP、网卡速率
+# ---------------------------------------------------------------------------
+detect_local_ip() {
+  local ip
+  # 优先取默认路由出口网卡的地址（不实际发包）
+  ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
+  [[ -z "$ip" ]] && ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  printf '%s' "$ip"
+}
+
+nic_speed_info() {
+  local iface speed
+  NIC_SPEED=""
+  iface="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+  if [[ -n "$iface" && -r "/sys/class/net/$iface/speed" ]]; then
+    speed="$(cat "/sys/class/net/$iface/speed" 2>/dev/null || true)"
+    if [[ -n "$speed" && "$speed" =~ ^[0-9]+$ && "$speed" -gt 0 ]]; then
+      NIC_SPEED="${iface} ${speed} Mbps"
+    fi
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# 2) 服务器发现（复刻 getServerIps.php 调用）
+# ---------------------------------------------------------------------------
+# 解析接口响应，填充带宽/接入号/城市/公网 IP/候选服务器
+apply_discover_response() {
+  local resp="$1"
+  BANDWIDTH_DOWN="$(json_unescape "$(json_str "$resp" bandwidthDown)")"
+  BANDWIDTH_UP="$(json_unescape "$(json_str "$resp" bandwidthUp)")"
+  ACCESS_ACCOUNT="$(json_unescape "$(json_str "$resp" account)")"
+  CITY_NAME="$(json_unescape "$(json_str "$resp" city)")"
+  CITY_SERVER="$(json_unescape "$(json_str "$resp" cityServer)")"
+  PUBLIC_IP="$(json_unescape "$(json_str "$resp" localIp)")"
+  SERVER_IPS_RAW="$(json_unescape "$(json_str "$resp" serverIpDown)")"
+}
+
+# 由 serverIpDown 生成候选 "<host> <port>" 列表
+# 去重；每个主机展开为 PORT_CANDIDATES 中的全部端口（-p 指定时只用该端口）
+build_candidates() {
+  local raw host p
+  CANDIDATES=""
+  raw="$(printf '%s' "$1" | tr ',' '\n' | sed -E 's/[[:space:]]+//g' | awk 'NF && !seen[$0]++')"
+  [[ -z "$raw" ]] && return 0
+  while IFS= read -r host; do
+    [[ -z "$host" ]] && continue
+    if [[ "$host" == *:* ]]; then
+      CANDIDATES+="${host%%:*} ${host##*:}"$'\n'
+    elif [[ -n "$PORT_OVERRIDE" ]]; then
+      CANDIDATES+="$host $PORT_OVERRIDE"$'\n'
+    else
+      for p in $PORT_CANDIDATES; do
+        CANDIDATES+="$host $p"$'\n'
+      done
+    fi
+  done <<< "$raw"
+  return 0
+}
+
+# 为单个主机生成 "<host> <port>" 候选（同样展开端口候选）
+build_host_candidates() {
+  local host="$1" p
+  CANDIDATES=""
+  [[ -z "$host" ]] && return 0
+  if [[ "$host" == *:* ]]; then
+    CANDIDATES+="${host%%:*} ${host##*:}"$'\n'
+  elif [[ -n "$PORT_OVERRIDE" ]]; then
+    CANDIDATES+="$host $PORT_OVERRIDE"$'\n'
+  else
+    for p in $PORT_CANDIDATES; do
+      CANDIDATES+="$host $p"$'\n'
+    done
+  fi
+  return 0
+}
+
+# 探测某个测速节点是否可达（取 /shmfile/2000 的响应码，2s 内）
+probe_endpoint() {
+  local code
+  code="$(curl -s -o /dev/null -m 2 -r 0-1023 \
+            -A "$UA" -w '%{http_code}' \
+            "http://$1:$2/shmfile/2000" 2>/dev/null || true)"
+  [[ "$code" =~ ^[23] ]]
+}
+
+# 依次探测候选，取第一个可达者
+select_reachable_server() {
+  local host port
+  while IFS=' ' read -r host port; do
+    [[ -z "$host" ]] && continue
+    if probe_endpoint "$host" "$port"; then
+      SERVER_HOST="$host"; SERVER_PORT="$port"
+      return 0
+    fi
+    log "  节点 $host:$port 不可达，尝试下一个 ..."
+  done <<< "$CANDIDATES"
+  return 1
+}
+
+# 采集宽带接入信息（城市/接入号/公网IP/签约带宽/候选服务器）
+# 与“选定哪个测速节点”解耦：无论 -c / -s / 自动，都统一执行一次，
+# 保证任何模式下结果块都带 城市/接入号、公网 IP、签约带宽 这几行。
+collect_account_info() {
+  local rand url resp aresp
+  rand=$(( (RANDOM<<15 | RANDOM) % 100000000 ))
+  url="${DISCOVER_URL}?rand=${rand}&ip_real=${IP_REAL}&port_real=${PORT_OVERRIDE:-$DEFAULT_PORT}"
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] GET $url   # 采集 城市/接入号/公网IP/签约带宽"
+    return 0
+  fi
+
+  info "查询宽带接入信息（$DISCOVER_URL）..."
+  resp="$(curl -s -m "$TIMEOUT" -A "$UA" \
+            -H 'Accept:application/json, text/javascript, */*; q=0.01' \
+            "$url" 2>/dev/null || true)"
+  [[ -n "$resp" ]] && apply_discover_response "$resp"
+
+  # 接口未给出接入号/城市时，再用 getAccessNum.do 兜底
+  if [[ -z "$ACCESS_ACCOUNT" || -z "$CITY_NAME" ]]; then
+    aresp="$(fetch_accessnum)"
+    [[ -z "$ACCESS_ACCOUNT" ]] && ACCESS_ACCOUNT="$(json_unescape "$(json_str "$aresp" accessNum)")"
+    [[ -z "$CITY_NAME" ]] && CITY_NAME="$(json_unescape "$(json_str "$aresp" city)")"
+  fi
+
+  # 仍未取到城市、但用户指定了城市时，用该城市名兜底，保证结果块不空行
+  if [[ -z "$CITY_NAME" && -n "$FORCE_CITY" ]]; then
+    CITY_NAME="$(city_cn_of "$FORCE_CITY")"
+  fi
+
+  if [[ -n "$BANDWIDTH_DOWN$BANDWIDTH_UP$CITY_NAME$ACCESS_ACCOUNT$PUBLIC_IP" ]]; then
+    info "接入信息：城市=${CITY_NAME:-?}  接入号=${ACCESS_ACCOUNT:-?}  公网IP=${PUBLIC_IP:-?}  签约带宽 下${BANDWIDTH_DOWN:-?}/上${BANDWIDTH_UP:-?} Mbps"
+  else
+    log "  未能获取城市/接入号/签约带宽（接口不可达），结果块将显示占位符“-”。"
+  fi
+
+  build_candidates "$SERVER_IPS_RAW"
+  return 0
+}
+
+discover_server() {
+  # 1) -s 直接指定服务器：只补齐端口，不参与发现
+  if [[ -n "$SERVER_HOST" ]]; then
+    SERVER_PORT="${SERVER_PORT:-${PORT_OVERRIDE:-$DEFAULT_PORT}}"
+    info "使用指定测速服务器：$SERVER_HOST:$SERVER_PORT"
+    return 0
+  fi
+
+  # 2) -c 强制城市：固定用 <城市代号>.10000gd.tech
+  if [[ -n "$FORCE_CITY" ]]; then
+    local h
+    if h="$(resolve_city_host "$FORCE_CITY")"; then
+      build_host_candidates "$h"
+      if [[ "$DRY_RUN" -eq 1 ]]; then
+        info "[dry-run] 按指定城市选择节点：$h（端口自动探测）"
+        SERVER_HOST="$h"; SERVER_PORT="${PORT_OVERRIDE:-$DEFAULT_PORT}"
+        return 0
+      fi
+      if select_reachable_server; then
+        info "按指定城市选择节点：$SERVER_HOST:$SERVER_PORT"
+        return 0
+      fi
+      SERVER_HOST="$h"; SERVER_PORT="${PORT_OVERRIDE:-$DEFAULT_PORT}"
+      info "按指定城市选择节点：$SERVER_HOST:$SERVER_PORT（端口探测未成功，请用 -p 指定端口）"
+      return 0
+    fi
+    die "无法识别的城市代号/名称：$FORCE_CITY"
+  fi
+
+  # 3) 自动：优先用接口返回的 serverIpDown 候选
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    SERVER_HOST="$(resolve_city_host SZ)"; SERVER_PORT="${PORT_OVERRIDE:-$DEFAULT_PORT}"
+    info "[dry-run] 自动选择节点（示例）：$SERVER_HOST:$SERVER_PORT"
+    return 0
+  fi
+
+  if [[ -n "$CANDIDATES" ]]; then
+    info "候选测速服务器：$(printf '%s' "$CANDIDATES" | tr '\n' ' ')"
+    if select_reachable_server; then
+      info "选中测速服务器：$SERVER_HOST:$SERVER_PORT"
+      return 0
+    fi
+    log "  候选服务器均不可达，改用城市节点域名。"
+  else
+    log "  接口未给出 serverIpDown，改用城市节点域名。"
+  fi
+
+  # 回退 1：按接口返回的城市映射到 <城市代号>.10000gd.tech，同样做多端口探测
+  local city_key h
+  city_key="${CITY_SERVER:-$CITY_NAME}"
+  if [[ -n "$city_key" ]] && h="$(resolve_city_host "$city_key")"; then
+    build_host_candidates "$h"
+    if select_reachable_server; then
+      info "按城市映射到节点：$SERVER_HOST:$SERVER_PORT"
+      return 0
+    fi
+  fi
+
+  # 回退 2：内置兜底主机，同样做多端口探测
+  build_host_candidates "$FALLBACK_HOST"
+  if select_reachable_server; then
+    info "回退到内置兜底节点：$SERVER_HOST:$SERVER_PORT"
+    return 0
+  fi
+
+  # 全部探测失败：仍给出首选端口，便于排查
+  SERVER_HOST="$FALLBACK_HOST"; SERVER_PORT="${PORT_OVERRIDE:-$DEFAULT_PORT}"
+  info "回退到内置兜底节点：$SERVER_HOST:$SERVER_PORT（端口探测未成功，可用 -p 指定端口）"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# 3) Ping：延迟与丢包（等价于 ping <host> -n 5 -l 1400）
+# ---------------------------------------------------------------------------
+do_ping() {
+  info "Ping 延迟测试（$PING_COUNT 个包 / 每包 ${PING_PAYLOAD} 字节）..."
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] ping -c $PING_COUNT -s $PING_PAYLOAD $SERVER_HOST"
+    return 0
+  fi
+  local out
+  out="$(ping -n -c "$PING_COUNT" -s "$PING_PAYLOAD" -W 2 "$SERVER_HOST" 2>/dev/null || true)"
+  PING_LOSS="$(printf '%s' "$out" | grep -oE '[0-9]+(\.[0-9]+)?% packet loss' | grep -oE '^[0-9.]+' || true)"
+  PING_AVG="$(printf '%s' "$out" \
+    | grep -oE '(rtt|round-trip)[^=]*= *[0-9.]+/[0-9.]+/[0-9.]+/[0-9.]+' \
+    | grep -oE '[0-9.]+/[0-9.]+/[0-9.]+/[0-9.]+' | head -1 | awk -F/ '{print $2}' || true)"
+  if [[ -z "$PING_LOSS" ]]; then PING_LOSS="100"; fi
+  if [[ -z "$PING_AVG"  ]]; then PING_AVG="-"  ; fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# 4) 下行测速（复刻 GET http://<host>:<port>/shmfile/2000）
+# ---------------------------------------------------------------------------
+do_download() {
+  local url="http://${SERVER_HOST}:${SERVER_PORT}/shmfile/2000"
+  info "下行测速中（$DURATION 秒）...  $url"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] curl --max-time $DURATION -o /dev/null '$url'"
+    return 0
+  fi
+  local res speed code
+  res="$(curl -s -o /dev/null --max-time "$DURATION" -A "$UA" \
+           -w '%{speed_download} %{size_download} %{http_code}' "$url" 2>/dev/null || true)"
+  speed="$(printf '%s' "$res" | awk '{print $1}')"
+  code="$(printf '%s' "$res" | awk '{print $3}')"
+  if [[ -z "$speed" || "$speed" == "0" ]]; then
+    log "  下行测速未取到数据（HTTP ${code:-无响应}），请检查网络或服务器。"
+    DL_MBPS=""
+    return 0
+  fi
+  DL_MBPS="$(bytes_to_mbps "$speed")"
+}
+
+# ---------------------------------------------------------------------------
+# 5) 上行测速（复刻 POST http://<host>:<port>/upload）
+# ---------------------------------------------------------------------------
+# 上行测速的 HTTP 超时：基础为下行时长×3；签约上行带宽已知时，
+# 再按“包大小 / 带宽”的 1.5 倍估算兜底，避免包变大后被固定超时掐断。
+compute_upload_timeout() {
+  local base=$((DURATION*3)) est=0
+  if [[ "${BANDWIDTH_UP:-}" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+     && awk -v b="$BANDWIDTH_UP" 'BEGIN{exit !(b>0)}'; then
+    est="$(awk -v mib="$((UPLOAD_SIZE/1024/1024))" -v b="$BANDWIDTH_UP" \
+             'BEGIN{ printf "%d", int((mib*8/b)*1.5 + 5) }')"
+    (( est > base )) && base="$est"
+  fi
+  printf '%s' "$base"
+}
+
+# 上传包大小自适应（在采集到签约带宽之后、真正上传之前调用）：
+#   1) 用户用 -u 手动指定 -> 一律尊重，不覆盖；
+#   2) 未指定 且 签约上行带宽 > 0 -> 上传包 = 上行带宽数值 × UPLOAD_SIZE_AUTO_FACTOR (MiB)
+#      （例：上行 100 Mbps -> 200 MiB）；
+#   3) 未指定 且 上行带宽缺失或为 0 -> 保留初始默认 50 MiB。
+auto_tune_upload_size() {
+  [[ "$DO_UPLOAD" -eq 1 ]] || return 0
+
+  if [[ "$UPLOAD_SIZE_USER" -eq 1 ]]; then
+    info "上传包大小：$((UPLOAD_SIZE/1024/1024)) MiB（-u 手动指定，不做自适应）"
+  elif [[ "${BANDWIDTH_UP:-}" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+       && awk -v b="$BANDWIDTH_UP" 'BEGIN{exit !(b>0)}'; then
+    UPLOAD_SIZE="$(awk -v b="$BANDWIDTH_UP" -v f="$UPLOAD_SIZE_AUTO_FACTOR" \
+                     'BEGIN{ printf "%d", int(b*f*1024*1024 + 0.5) }')"
+    info "签约上行带宽 ${BANDWIDTH_UP} Mbps，上传包大小自适应为 $((UPLOAD_SIZE/1024/1024)) MiB（×$UPLOAD_SIZE_AUTO_FACTOR）"
+  elif [[ "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] 上传包大小默认 $((DEFAULT_UPLOAD_SIZE/1024/1024)) MiB；若接口返回签约上行带宽>0，将自动设为该值×$UPLOAD_SIZE_AUTO_FACTOR MiB"
+  else
+    info "上传包大小：$((DEFAULT_UPLOAD_SIZE/1024/1024)) MiB（签约上行带宽未知或为 0，保留默认）"
+  fi
+
+  UPLOAD_TIMEOUT="$(compute_upload_timeout)"
+  return 0
+}
+
+do_upload() {
+  local url="http://${SERVER_HOST}:${SERVER_PORT}/upload"
+  local tmo="${UPLOAD_TIMEOUT:-0}"
+  (( tmo > 0 )) || tmo=$((DURATION*3))
+  info "上行测速中（发送 $((UPLOAD_SIZE/1024/1024)) MiB，超时 ${tmo}s）...  $url"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] curl --max-time $tmo --data-binary @<${UPLOAD_SIZE}B> '$url'"
+    return 0
+  fi
+  TMP_UPLOAD="$(mktemp "${TMPDIR:-/tmp}/gdspeed.XXXXXX")"
+  head -c "$UPLOAD_SIZE" /dev/zero > "$TMP_UPLOAD"
+  local res speed code
+  res="$(curl -s -o /dev/null --max-time "$tmo" -A "$UA" \
+           -H 'Expect:' -H 'Content-Type: application/x-www-form-urlencoded' \
+           --data-binary "@${TMP_UPLOAD}" \
+           -w '%{speed_upload} %{http_code}' "$url" 2>/dev/null || true)"
+  speed="$(printf '%s' "$res" | awk '{print $1}')"
+  code="$(printf '%s' "$res" | awk '{print $2}')"
+  if [[ -z "$speed" || "$speed" == "0" ]]; then
+    log "  上行测速未取到数据（HTTP ${code:-无响应}）。"
+    UL_MBPS=""
+    return 0
+  fi
+  UL_MBPS="$(bytes_to_mbps "$speed")"
+}
+
+# ---------------------------------------------------------------------------
+# 6) 结果上报（复刻 proxy_client_result.php）
+# ---------------------------------------------------------------------------
+fetch_accessnum() {
+  local rand body resp
+  rand=$(( (RANDOM<<15 | RANDOM) % 100000000 ))
+  body='{"ip":""}'
+  resp="$(curl -s -m "$TIMEOUT" -X POST \
+            -H 'Content-Type:application/json; charset=UTF-8' \
+            -H 'Accept:application/json, text/javascript, */*; q=0.01' \
+            --data-binary "$body" \
+            "${ACCESSNUM_URL}?rand=${rand}" 2>/dev/null || true)"
+  printf '%s' "$resp"
+}
+
+do_report() {
+  local account city
+  account="$ACCESS_ACCOUNT"
+  city="$CITY_NAME"
+
+  # 若发现阶段未拿到接入号/城市，再单独调用 getAccessNum.do
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    if [[ -z "$account" ]]; then
+      info "[dry-run] POST ${ACCESSNUM_URL}?rand=<rand>  body={\"ip\":\"\"}"
+    fi
+  elif [[ -z "$account" ]]; then
+    info "获取接入号/城市信息 ..."
+    local resp
+    resp="$(fetch_accessnum)"
+    account="$(json_unescape "$(json_str "$resp" accessNum)")"
+    [[ -z "$city" ]] && city="$(json_unescape "$(json_str "$resp" city)")"
+  fi
+  [[ -z "$account" ]] && account="null"
+  [[ -z "$city" ]] && city=""
+
+  local url
+  url="${REPORT_ENDPOINT}?TestTypeExt=DownloadTest"
+  url+="&BandWidth=${DL_MBPS:-0}"
+  url+="&DownloadSpeed=${DL_MBPS:-0}"
+  url+="&Logs=gdspeed_linux"
+  url+="&city=$(urlencode "$city")"
+  url+="&failureValue="
+  url+="&account=${account}"
+  url+="&Client=${CLIENT_TAG}"
+  url+="&version=${APP_VERSION}"
+  url+="&connType=wired"
+  url+="&uploadBandWidth=${UL_MBPS:-0}"
+  url+="&uploadSpeed=${UL_MBPS:-0}"
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    info "[dry-run] GET $url"
+    return 0
+  fi
+  info "上报测速结果 ..."
+  curl -s -m "$TIMEOUT" -A "$UA" -o /dev/null "$url" 2>/dev/null \
+    || log "  上报请求未成功（不影响本地结果）。"
+}
+
+# ---------------------------------------------------------------------------
+# 7) 输出汇总
+# ---------------------------------------------------------------------------
+print_report() {
+  echo
+  echo "======================= 广东电信宽带测速结果 ======================="
+  printf '  客户端标识 : %s  v%s\n' "$CLIENT_TAG" "$APP_VERSION"
+  printf '  网卡链路速率: %s\n' "${NIC_SPEED:-（未知）}"
+  printf '  城市/接入号: %s / %s\n' "${CITY_NAME:--}" "${ACCESS_ACCOUNT:--}"
+  printf '  公网 IP    : %s\n' "${PUBLIC_IP:--}"
+  printf '  本机 IP    : %s\n' "${LOCAL_IP:--}"
+  printf '  签约带宽   : 下行 %s Mbps / 上行 %s Mbps\n' "${BANDWIDTH_DOWN:--}" "${BANDWIDTH_UP:--}"
+  if [[ "$DO_DOWNLOAD" -eq 1 || "$DO_UPLOAD" -eq 1 ]]; then
+    printf '  测速服务器 : %s:%s\n' "$SERVER_HOST" "$SERVER_PORT"
+    printf '  延迟       : %s ms\n' "${PING_AVG:-（未测）}"
+    printf '  丢包率     : %s%%\n' "${PING_LOSS:-（未测）}"
+  fi
+  if [[ "$DO_DOWNLOAD" -eq 1 ]]; then
+    printf '  下行速度   : %s Mbps\n' "${DL_MBPS:-（无数据）}"
+  fi
+  if [[ "$DO_UPLOAD" -eq 1 ]]; then
+    printf '  上行速度   : %s Mbps\n' "${UL_MBPS:-（无数据）}"
+    printf '  上传包大小 : %s MiB\n' "$((UPLOAD_SIZE/1024/1024))"
+  fi
+  echo "===================================================================="
+
+  if [[ "$DO_DOWNLOAD" -eq 0 && "$DO_UPLOAD" -eq 0 ]]; then
+    print_measure_tips
+  fi
+}
+
+# 未测速时的操作指引（默认模式专属）
+print_measure_tips() {
+  echo
+  echo "本次仅显示接入信息，未进行测速。需要测速请加以下参数："
+  echo "  -d              开启下行测速（默认 $DEFAULT_DURATION 秒，可用 -t 调整时长）"
+  echo "  -u              开启上行测速，上传包大小自适应（签约上行带宽×$UPLOAD_SIZE_AUTO_FACTOR MiB）"
+  echo "  -u <MiB>        开启上行测速，并手动指定上传包大小"
+  printf '  例：%s -d -u        # 下行 + 上行（自适应）\n' "$PROG"
+  printf '  例：%s -d -u 200    # 下行 + 上行（上传包 200 MiB）\n' "$PROG"
+  printf '  完整选项见 %s --help\n' "$PROG"
+}
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+main() {
+  parse_args "$@"
+  need curl
+
+  LOCAL_IP="$(detect_local_ip)"
+  [[ -z "$IP_REAL" ]] && IP_REAL="$LOCAL_IP"
+  nic_speed_info
+
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    TMPDIR_SELF="$(mktemp -d "${TMPDIR:-/tmp}/gdspeed.XXXXXX")"
+  fi
+
+  echo "广东电信宽带测速（Linux 版）"
+  echo
+
+  collect_account_info
+
+  # 只有开启了下行或上行测速，才需要选节点、跑 ping、做吞吐测试
+  if [[ "$DO_DOWNLOAD" -eq 1 || "$DO_UPLOAD" -eq 1 ]]; then
+    need ping
+    auto_tune_upload_size
+    discover_server
+    do_ping
+    if [[ "$DO_DOWNLOAD" -eq 1 ]]; then do_download; fi
+    if [[ "$DO_UPLOAD" -eq 1 ]]; then do_upload; fi
+  fi
+
+  print_report
+  if [[ "$DO_REPORT" -eq 1 ]]; then do_report; fi
+  return 0
+}
+
+main "$@"
